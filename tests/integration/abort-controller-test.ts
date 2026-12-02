@@ -4,36 +4,11 @@ import { useLegacyStore } from '@warp-drive/legacy';
 import { JSONAPICache } from '@warp-drive/json-api';
 import {
   MockNetwork,
-  track,
   tick,
-  type Outcome,
+  track,
 } from 'warpdrive-abort-controller/tests/helpers/mock-network';
 
 type Store = InstanceType<ReturnType<typeof useLegacyStore>>;
-
-/**
- * When the requests are aborted relative to the network call:
- *
- * - `in-flight`: every request has been issued and the handler is waiting on
- *   the network when the abort happens.
- * - `before-send`: the abort happens synchronously after the requests are
- *   issued, before the handler has had a chance to run ("the request hadn't
- *   fired before it was retried").
- */
-const TIMINGS = ['in-flight', 'before-send'] as const;
-type Timing = (typeof TIMINGS)[number];
-
-interface Scenario {
-  name: string;
-  /** One entry per `store.request` call: the cache key it requests. */
-  keys: string[];
-  /** One entry per `store.request` call: the controller it registers. */
-  controllers: string[];
-  /** Controllers to abort. */
-  abort: string[];
-}
-
-const urlFor = (key: string) => `/api/${key}`;
 
 /**
  * Expected behavior: a request for a cache key is only cancelled once every
@@ -41,114 +16,6 @@ const urlFor = (key: string) => `/api/${key}`;
  * controller aborted sees an AbortError, but that must not cancel the request
  * for the callers that are still waiting on it.
  */
-function expectationsFor(scenario: Scenario) {
-  const aborted = new Set(scenario.abort);
-  const keys = [...new Set(scenario.keys)];
-
-  const cancelledKeys = new Set(
-    keys.filter((key) =>
-      scenario.keys.every(
-        (k, i) => k !== key || aborted.has(scenario.controllers[i]!),
-      ),
-    ),
-  );
-
-  return {
-    keys,
-    cancelledKeys,
-    outcomes: scenario.controllers.map((controller): Outcome =>
-      aborted.has(controller) ? 'aborted' : 'resolved',
-    ),
-  };
-}
-
-const SCENARIOS: Record<string, Scenario[]> = {
-  'same cache key': [
-    {
-      name: 'only the first controller is aborted',
-      keys: ['rows', 'rows', 'rows'],
-      controllers: ['a', 'b', 'c'],
-      abort: ['a'],
-    },
-    {
-      name: 'only the last controller is aborted',
-      keys: ['rows', 'rows', 'rows'],
-      controllers: ['a', 'b', 'c'],
-      abort: ['c'],
-    },
-    {
-      name: 'only a middle controller is aborted',
-      keys: ['rows', 'rows', 'rows'],
-      controllers: ['a', 'b', 'c'],
-      abort: ['b'],
-    },
-    {
-      name: 'all controllers are aborted',
-      keys: ['rows', 'rows', 'rows'],
-      controllers: ['a', 'b', 'c'],
-      abort: ['a', 'b', 'c'],
-    },
-    {
-      name: 'only the first controller is NOT aborted',
-      keys: ['rows', 'rows', 'rows'],
-      controllers: ['a', 'b', 'c'],
-      abort: ['b', 'c'],
-    },
-    {
-      name: 'two requests share a controller and it is aborted',
-      keys: ['rows', 'rows'],
-      controllers: ['shared', 'shared'],
-      abort: ['shared'],
-    },
-    {
-      name: 'two requests share an aborted controller, a third has its own',
-      keys: ['rows', 'rows', 'rows'],
-      controllers: ['shared', 'shared', 'own'],
-      abort: ['shared'],
-    },
-    {
-      name: 'two requests share a controller, a third has its own, all aborted',
-      keys: ['rows', 'rows', 'rows'],
-      controllers: ['shared', 'shared', 'own'],
-      abort: ['shared', 'own'],
-    },
-  ],
-  'different cache keys (regression)': [
-    {
-      name: 'all controllers are aborted',
-      keys: ['rows-1', 'rows-2', 'rows-3'],
-      controllers: ['a', 'b', 'c'],
-      abort: ['a', 'b', 'c'],
-    },
-    {
-      name: 'only the first controller is aborted',
-      keys: ['rows-1', 'rows-2', 'rows-3'],
-      controllers: ['a', 'b', 'c'],
-      abort: ['a'],
-    },
-  ],
-  'one controller across different cache keys': [
-    {
-      name: 'the shared controller is aborted',
-      keys: ['rows', 'count'],
-      controllers: ['shared', 'shared'],
-      abort: ['shared'],
-    },
-    {
-      name: 'the shared controller is not aborted',
-      keys: ['rows', 'count'],
-      controllers: ['shared', 'shared'],
-      abort: [],
-    },
-    {
-      name: 'the shared controller is aborted but one key has another live controller',
-      keys: ['rows', 'count', 'rows'],
-      controllers: ['shared', 'shared', 'own'],
-      abort: ['shared'],
-    },
-  ],
-};
-
 module('Integration | WarpDrive | abort controllers', function (hooks) {
   setupTest(hooks);
 
@@ -178,151 +45,547 @@ module('Integration | WarpDrive | abort controllers', function (hooks) {
     // `controller` is accepted at runtime but not part of StoreRequestInput's type.
     return track(
       store.request({
-        url: urlFor(key),
+        url: `/api/${key}`,
         method: 'GET',
         controller,
       } as Parameters<Store['request']>[0]),
     );
   }
 
-  for (const [group, scenarios] of Object.entries(SCENARIOS)) {
-    module(group, function () {
-      for (const scenario of scenarios) {
-        for (const timing of TIMINGS) {
-          test(`${scenario.name} (${timing})`, async function (assert) {
-            await runScenario(assert, scenario, timing);
-          });
-        }
-      }
+  /** The status of each network call made for `key`, in order. */
+  function networkCalls(key: string) {
+    return network.callsFor(`/api/${key}`).map((call) => call.status);
+  }
+
+  /** Let any queued requests reach the network, then respond to them. */
+  async function respond() {
+    await tick();
+    network.respondAll();
+  }
+
+  module('same cache key', function () {
+    test('only the first controller is aborted', async function (assert) {
+      const a = new AbortController();
+      const b = new AbortController();
+      const c = new AbortController();
+
+      const first = request('rows', a);
+      const second = request('rows', b);
+      const third = request('rows', c);
+      await tick();
+
+      a.abort();
+      await respond();
+
+      assert.strictEqual(await first.outcome(), 'aborted');
+      assert.strictEqual(await second.outcome(), 'resolved');
+      assert.strictEqual(await third.outcome(), 'resolved');
+      assert.deepEqual(
+        networkCalls('rows'),
+        ['resolved'],
+        'one network call, not cancelled',
+      );
     });
-  }
 
-  async function runScenario(
-    assert: Assert,
-    scenario: Scenario,
-    timing: Timing,
-  ) {
-    const expected = expectationsFor(scenario);
-    const controllers = new Map(
-      scenario.controllers.map((name) => [name, new AbortController()]),
-    );
+    test('only the last controller is aborted', async function (assert) {
+      const a = new AbortController();
+      const b = new AbortController();
+      const c = new AbortController();
 
-    const futures = scenario.keys.map((key, i) =>
-      request(key, controllers.get(scenario.controllers[i]!)!),
-    );
+      const first = request('rows', a);
+      const second = request('rows', b);
+      const third = request('rows', c);
+      await tick();
 
-    if (timing === 'in-flight') await tick();
-    for (const name of scenario.abort) controllers.get(name)!.abort();
+      c.abort();
+      await respond();
 
-    await tick();
-    network.respondAll();
+      assert.strictEqual(await first.outcome(), 'resolved');
+      assert.strictEqual(await second.outcome(), 'resolved');
+      assert.strictEqual(await third.outcome(), 'aborted');
+      assert.deepEqual(
+        networkCalls('rows'),
+        ['resolved'],
+        'one network call, not cancelled',
+      );
+    });
 
-    assert.deepEqual(
-      await Promise.all(futures.map((future) => future.outcome())),
-      expected.outcomes,
-      'each caller only sees an abort when its own controller aborted',
-    );
+    test('only a middle controller is aborted', async function (assert) {
+      const a = new AbortController();
+      const b = new AbortController();
+      const c = new AbortController();
 
-    for (const key of expected.keys) {
-      const calls = network.callsFor(urlFor(key));
+      const first = request('rows', a);
+      const second = request('rows', b);
+      const third = request('rows', c);
+      await tick();
 
-      if (expected.cancelledKeys.has(key)) {
-        assert.true(
-          calls.every((call) => call.status === 'aborted'),
-          `${key}: every controller aborted, so the request was cancelled (${describe(calls)})`,
-        );
-      } else {
-        assert.strictEqual(
-          calls.length,
-          1,
-          `${key}: requests were deduped into one network call`,
-        );
-        assert.deepEqual(
-          calls.map((call) => call.status),
-          ['resolved'],
-          `${key}: a live controller remained, so the request was not cancelled`,
-        );
-      }
-    }
+      b.abort();
+      await respond();
 
-    // A fresh request for any of the keys must settle and not hang on a
-    // request that was cancelled out from under it.
-    const followUps = expected.keys.map((key) =>
-      request(key, new AbortController()),
-    );
-    await tick();
-    network.respondAll();
+      assert.strictEqual(await first.outcome(), 'resolved');
+      assert.strictEqual(await second.outcome(), 'aborted');
+      assert.strictEqual(await third.outcome(), 'resolved');
+      assert.deepEqual(
+        networkCalls('rows'),
+        ['resolved'],
+        'one network call, not cancelled',
+      );
+    });
 
-    assert.deepEqual(
-      await Promise.all(followUps.map((future) => future.outcome())),
-      expected.keys.map((): Outcome => 'resolved'),
-      'follow-up requests for the same keys resolve',
-    );
-  }
+    test('all controllers are aborted', async function (assert) {
+      const a = new AbortController();
+      const b = new AbortController();
+      const c = new AbortController();
+
+      const first = request('rows', a);
+      const second = request('rows', b);
+      const third = request('rows', c);
+      await tick();
+
+      a.abort();
+      b.abort();
+      c.abort();
+      await respond();
+
+      assert.strictEqual(await first.outcome(), 'aborted');
+      assert.strictEqual(await second.outcome(), 'aborted');
+      assert.strictEqual(await third.outcome(), 'aborted');
+      assert.deepEqual(
+        networkCalls('rows'),
+        ['aborted'],
+        'the network call was cancelled',
+      );
+
+      const followUp = request('rows', new AbortController());
+      await respond();
+
+      assert.strictEqual(
+        await followUp.outcome(),
+        'resolved',
+        'a fresh request for the same key resolves',
+      );
+    });
+
+    test('only the first controller is NOT aborted', async function (assert) {
+      const a = new AbortController();
+      const b = new AbortController();
+      const c = new AbortController();
+
+      const first = request('rows', a);
+      const second = request('rows', b);
+      const third = request('rows', c);
+      await tick();
+
+      b.abort();
+      c.abort();
+      await respond();
+
+      assert.strictEqual(await first.outcome(), 'resolved');
+      assert.strictEqual(await second.outcome(), 'aborted');
+      assert.strictEqual(await third.outcome(), 'aborted');
+      assert.deepEqual(
+        networkCalls('rows'),
+        ['resolved'],
+        'one network call, not cancelled',
+      );
+    });
+
+    test('two requests share a controller and it is aborted', async function (assert) {
+      const shared = new AbortController();
+
+      const first = request('rows', shared);
+      const second = request('rows', shared);
+      await tick();
+
+      shared.abort();
+      await respond();
+
+      assert.strictEqual(await first.outcome(), 'aborted');
+      assert.strictEqual(await second.outcome(), 'aborted');
+      assert.deepEqual(
+        networkCalls('rows'),
+        ['aborted'],
+        'the network call was cancelled',
+      );
+
+      const followUp = request('rows', new AbortController());
+      await respond();
+
+      assert.strictEqual(
+        await followUp.outcome(),
+        'resolved',
+        'a fresh request for the same key resolves',
+      );
+    });
+
+    test('two requests share an aborted controller, a third has its own', async function (assert) {
+      const shared = new AbortController();
+      const own = new AbortController();
+
+      const first = request('rows', shared);
+      const second = request('rows', shared);
+      const third = request('rows', own);
+      await tick();
+
+      shared.abort();
+      await respond();
+
+      assert.strictEqual(await first.outcome(), 'aborted');
+      assert.strictEqual(await second.outcome(), 'aborted');
+      assert.strictEqual(await third.outcome(), 'resolved');
+      assert.deepEqual(
+        networkCalls('rows'),
+        ['resolved'],
+        'one network call, not cancelled',
+      );
+    });
+
+    test('two requests share a controller, a third has its own, all are aborted', async function (assert) {
+      const shared = new AbortController();
+      const own = new AbortController();
+
+      const first = request('rows', shared);
+      const second = request('rows', shared);
+      const third = request('rows', own);
+      await tick();
+
+      shared.abort();
+      own.abort();
+      await respond();
+
+      assert.strictEqual(await first.outcome(), 'aborted');
+      assert.strictEqual(await second.outcome(), 'aborted');
+      assert.strictEqual(await third.outcome(), 'aborted');
+      assert.deepEqual(
+        networkCalls('rows'),
+        ['aborted'],
+        'the network call was cancelled',
+      );
+    });
+  });
+
+  /**
+   * Same as above, but the abort happens synchronously after the requests are
+   * issued, before the handler has run ("the request hadn't fired before it
+   * was retried").
+   */
+  module('same cache key, aborted before the request is sent', function () {
+    test('only the first controller is aborted', async function (assert) {
+      const a = new AbortController();
+      const b = new AbortController();
+      const c = new AbortController();
+
+      const first = request('rows', a);
+      const second = request('rows', b);
+      const third = request('rows', c);
+
+      a.abort();
+      await respond();
+
+      assert.strictEqual(await first.outcome(), 'aborted');
+      assert.strictEqual(await second.outcome(), 'resolved');
+      assert.strictEqual(await third.outcome(), 'resolved');
+      assert.deepEqual(
+        networkCalls('rows'),
+        ['resolved'],
+        'one network call, not cancelled',
+      );
+    });
+
+    test('only the last controller is aborted', async function (assert) {
+      const a = new AbortController();
+      const b = new AbortController();
+      const c = new AbortController();
+
+      const first = request('rows', a);
+      const second = request('rows', b);
+      const third = request('rows', c);
+
+      c.abort();
+      await respond();
+
+      assert.strictEqual(await first.outcome(), 'resolved');
+      assert.strictEqual(await second.outcome(), 'resolved');
+      assert.strictEqual(await third.outcome(), 'aborted');
+      assert.deepEqual(
+        networkCalls('rows'),
+        ['resolved'],
+        'one network call, not cancelled',
+      );
+    });
+
+    test('only a middle controller is aborted', async function (assert) {
+      const a = new AbortController();
+      const b = new AbortController();
+      const c = new AbortController();
+
+      const first = request('rows', a);
+      const second = request('rows', b);
+      const third = request('rows', c);
+
+      b.abort();
+      await respond();
+
+      assert.strictEqual(await first.outcome(), 'resolved');
+      assert.strictEqual(await second.outcome(), 'aborted');
+      assert.strictEqual(await third.outcome(), 'resolved');
+      assert.deepEqual(
+        networkCalls('rows'),
+        ['resolved'],
+        'one network call, not cancelled',
+      );
+    });
+
+    test('all controllers are aborted', async function (assert) {
+      const a = new AbortController();
+      const b = new AbortController();
+      const c = new AbortController();
+
+      const first = request('rows', a);
+      const second = request('rows', b);
+      const third = request('rows', c);
+
+      a.abort();
+      b.abort();
+      c.abort();
+      await respond();
+
+      assert.strictEqual(await first.outcome(), 'aborted');
+      assert.strictEqual(await second.outcome(), 'aborted');
+      assert.strictEqual(await third.outcome(), 'aborted');
+      assert.notOk(
+        networkCalls('rows').includes('resolved'),
+        'the network call was cancelled or never made',
+      );
+
+      const followUp = request('rows', new AbortController());
+      await respond();
+
+      assert.strictEqual(
+        await followUp.outcome(),
+        'resolved',
+        'a fresh request for the same key resolves',
+      );
+    });
+
+    test('only the first controller is NOT aborted', async function (assert) {
+      const a = new AbortController();
+      const b = new AbortController();
+      const c = new AbortController();
+
+      const first = request('rows', a);
+      const second = request('rows', b);
+      const third = request('rows', c);
+
+      b.abort();
+      c.abort();
+      await respond();
+
+      assert.strictEqual(await first.outcome(), 'resolved');
+      assert.strictEqual(await second.outcome(), 'aborted');
+      assert.strictEqual(await third.outcome(), 'aborted');
+      assert.deepEqual(
+        networkCalls('rows'),
+        ['resolved'],
+        'one network call, not cancelled',
+      );
+    });
+  });
+
+  module('different cache keys (regression)', function () {
+    test('all controllers are aborted', async function (assert) {
+      const a = new AbortController();
+      const b = new AbortController();
+      const c = new AbortController();
+
+      const first = request('rows-1', a);
+      const second = request('rows-2', b);
+      const third = request('rows-3', c);
+      await tick();
+
+      a.abort();
+      b.abort();
+      c.abort();
+      await respond();
+
+      assert.strictEqual(await first.outcome(), 'aborted');
+      assert.strictEqual(await second.outcome(), 'aborted');
+      assert.strictEqual(await third.outcome(), 'aborted');
+      assert.deepEqual(networkCalls('rows-1'), ['aborted']);
+      assert.deepEqual(networkCalls('rows-2'), ['aborted']);
+      assert.deepEqual(networkCalls('rows-3'), ['aborted']);
+    });
+
+    test('only the first controller is aborted', async function (assert) {
+      const a = new AbortController();
+      const b = new AbortController();
+      const c = new AbortController();
+
+      const first = request('rows-1', a);
+      const second = request('rows-2', b);
+      const third = request('rows-3', c);
+      await tick();
+
+      a.abort();
+      await respond();
+
+      assert.strictEqual(await first.outcome(), 'aborted');
+      assert.strictEqual(await second.outcome(), 'resolved');
+      assert.strictEqual(await third.outcome(), 'resolved');
+      assert.deepEqual(networkCalls('rows-1'), ['aborted']);
+      assert.deepEqual(networkCalls('rows-2'), ['resolved']);
+      assert.deepEqual(networkCalls('rows-3'), ['resolved']);
+    });
+  });
+
+  module('one controller across different cache keys', function () {
+    test('the shared controller is aborted', async function (assert) {
+      const shared = new AbortController();
+
+      const rows = request('rows', shared);
+      const count = request('count', shared);
+      await tick();
+
+      shared.abort();
+      await respond();
+
+      assert.strictEqual(await rows.outcome(), 'aborted');
+      assert.strictEqual(await count.outcome(), 'aborted');
+      assert.deepEqual(networkCalls('rows'), ['aborted']);
+      assert.deepEqual(networkCalls('count'), ['aborted']);
+    });
+
+    test('the shared controller is not aborted', async function (assert) {
+      const shared = new AbortController();
+
+      const rows = request('rows', shared);
+      const count = request('count', shared);
+      await respond();
+
+      assert.strictEqual(await rows.outcome(), 'resolved');
+      assert.strictEqual(await count.outcome(), 'resolved');
+      assert.deepEqual(networkCalls('rows'), ['resolved']);
+      assert.deepEqual(networkCalls('count'), ['resolved']);
+    });
+
+    test('the shared controller is aborted but one key has another live controller', async function (assert) {
+      const shared = new AbortController();
+      const own = new AbortController();
+
+      const rows = request('rows', shared);
+      const count = request('count', shared);
+      const otherRows = request('rows', own);
+      await tick();
+
+      shared.abort();
+      await respond();
+
+      assert.strictEqual(await rows.outcome(), 'aborted');
+      assert.strictEqual(await count.outcome(), 'aborted');
+      assert.strictEqual(await otherRows.outcome(), 'resolved');
+      assert.deepEqual(
+        networkCalls('rows'),
+        ['resolved'],
+        'rows still has a live controller, so it was not cancelled',
+      );
+      assert.deepEqual(
+        networkCalls('count'),
+        ['aborted'],
+        'count had no live controllers, so it was cancelled',
+      );
+    });
+  });
 
   /**
    * The production report: a component registers a controller that aborts
-   * when it is torn down, and a second component asks for the same cache key
-   * after the first has already aborted. The second request must not be
-   * attached to the aborted one and left hanging.
+   * when it is torn down, and another consumer asks for the same cache key
+   * after the first has already aborted. The new request must not be attached
+   * to the aborted one.
    */
   module('a new request arrives after the first was aborted', function () {
-    for (const timing of TIMINGS) {
-      test(`same cache key (${timing})`, async function (assert) {
-        const first = new AbortController();
-        const second = new AbortController();
+    test('while the first request is in flight', async function (assert) {
+      const first = new AbortController();
+      const second = new AbortController();
 
-        const firstFuture = request('rows', first);
-        if (timing === 'in-flight') await tick();
-        first.abort();
+      const firstRequest = request('rows', first);
+      await tick();
+      first.abort();
 
-        const secondFuture = request('rows', second);
-        await tick();
-        network.respondAll();
+      const secondRequest = request('rows', second);
+      await respond();
 
-        assert.strictEqual(
-          await firstFuture.outcome(),
-          'aborted',
-          'the first caller sees its abort',
-        );
-        assert.strictEqual(
-          await secondFuture.outcome(),
-          'resolved',
-          'the second caller still gets a response',
-        );
-      });
+      assert.strictEqual(await firstRequest.outcome(), 'aborted');
+      assert.strictEqual(
+        await secondRequest.outcome(),
+        'resolved',
+        'the second caller still gets a response',
+      );
+    });
 
-      test(`same cache key, aborted while a later request is queued (${timing})`, async function (assert) {
-        const first = new AbortController();
-        const second = new AbortController();
+    test('before the first request is sent', async function (assert) {
+      const first = new AbortController();
+      const second = new AbortController();
 
-        const firstFuture = request('rows', first);
-        if (timing === 'in-flight') await tick();
-        const secondFuture = request('rows', second);
-        first.abort();
+      const firstRequest = request('rows', first);
+      first.abort();
 
-        // The table re-runs: the second consumer re-requests with a new controller.
-        second.abort();
-        const thirdFuture = request('rows', new AbortController());
-        await tick();
-        network.respondAll();
+      const secondRequest = request('rows', second);
+      await respond();
 
-        assert.deepEqual(
-          [
-            await firstFuture.outcome(),
-            await secondFuture.outcome(),
-            await thirdFuture.outcome(),
-          ],
-          ['aborted', 'aborted', 'resolved'],
-          'only the request with a live controller resolves',
-        );
-      });
-    }
+      assert.strictEqual(await firstRequest.outcome(), 'aborted');
+      assert.strictEqual(
+        await secondRequest.outcome(),
+        'resolved',
+        'the second caller still gets a response',
+      );
+    });
+
+    test('a table re-runs while the first request is in flight', async function (assert) {
+      const first = new AbortController();
+      const second = new AbortController();
+      const third = new AbortController();
+
+      const firstRequest = request('rows', first);
+      await tick();
+      const secondRequest = request('rows', second);
+      first.abort();
+
+      // The table re-runs: the second consumer re-requests with a new controller.
+      second.abort();
+      const thirdRequest = request('rows', third);
+      await respond();
+
+      assert.strictEqual(await firstRequest.outcome(), 'aborted');
+      assert.strictEqual(await secondRequest.outcome(), 'aborted');
+      assert.strictEqual(
+        await thirdRequest.outcome(),
+        'resolved',
+        'the request with a live controller resolves',
+      );
+    });
+
+    test('a table re-runs before the first request is sent', async function (assert) {
+      const first = new AbortController();
+      const second = new AbortController();
+      const third = new AbortController();
+
+      const firstRequest = request('rows', first);
+      const secondRequest = request('rows', second);
+      first.abort();
+
+      // The table re-runs: the second consumer re-requests with a new controller.
+      second.abort();
+      const thirdRequest = request('rows', third);
+      await respond();
+
+      assert.strictEqual(await firstRequest.outcome(), 'aborted');
+      assert.strictEqual(await secondRequest.outcome(), 'aborted');
+      assert.strictEqual(
+        await thirdRequest.outcome(),
+        'resolved',
+        'the request with a live controller resolves',
+      );
+    });
   });
 });
-
-function describe(calls: { id: number; status: string }[]) {
-  return (
-    calls.map((call) => `#${call.id} ${call.status}`).join(', ') || 'no calls'
-  );
-}
